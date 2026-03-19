@@ -1,0 +1,303 @@
+\chapter{Implementazione e Architettura}
+L'obiettivo del presente capitolo è delineare l'architettura fondamentale condivisa dai due approcci implementativi, esplicitandone le divergenze sotto il profilo tecnico e funzionale. Il nucleo dell'architettura sperimentale in esame è costituito dal sistema di \textit{Inverse Kinematics} e dagli algoritmi di \textit{Reinforcement Learning} --- declinati nelle varianti profonda e tabulare --- unitamente alle strutture dati necessarie alla loro esecuzione. Al fine di mantenere una trattazione organica, i componenti strettamente vincolati alle specifiche piattaforme di simulazione (quali, ad esempio, le classi di supporto di \textit{ML-Agents} per Unity3D o la configurazione dei protocolli di messaggistica per i \textit{publisher} in ambiente Gazebo) verranno trattati come elementi integranti della fase di implementazione, distinguendoli nettamente dalle logiche algoritmiche di alto livello.
+\section{Il Braccio Robotico Unitree Z1}
+
+L'hardware oggetto del presente studio è il braccio robotico \textbf{Z1} prodotto da \textit{Unitree Robotics}, un manipolatore progettato originariamente per l'integrazione su vettori mobili ad alta mobilità e impiegato in questa sede come piattaforma di test per algoritmi di controllo avanzato.
+
+\subsection{Caratteristiche Elettromeccaniche}
+Il braccio meccanico Z1 si distingue per un design estremamente compatto e un rapporto peso/potenza ai vertici della sua categoria, rendendolo ideale per operazioni dinamiche di \textit{pick-and-place} e manipolazione agile. Con un peso complessivo di soli $4.1$ kg, il sistema integra motoriduttori capaci di sostenere un carico utile (\textit{payload}) superiore a $3$ kg, garantendo al contempo un'elevata precisione di posizionamento. La Tabella \ref{tab:z1_specs} riassume i parametri elettromeccanici e operativi fondamentali forniti dal costruttore.
+
+\begin{table}[h]
+    \centering
+    \renewcommand{\arraystretch}{1.3}
+    \begin{tabular}{ll}
+        \hline
+        \textbf{Parametro} & \textbf{Valore} \\
+        \hline
+        Gradi di Libertà (DOF) & 6 (Giunti rotoidali) \\
+        Peso complessivo & $4.1$ kg \\
+        Carico Utile (\textit{Payload}) & $\geq 3$ kg \\
+        Sbraccio Massimo (\textit{Reach}) & $740$ mm \\
+        Ripetibilità & $\sim 0.1$ mm \\
+        Alimentazione & $24$ V \\
+        Comunicazione & Ethernet \\
+        \hline
+    \end{tabular}
+    \vspace{0.2cm}
+    \caption{Parametri elettromeccanici principali del braccio Unitree Z1.}
+    \label{tab:z1_specs}
+\end{table}
+
+\subsection{Cinematica e Spazio di Lavoro}
+La catena cinematica del braccio Z1 è composta da sei gradi di libertà (\textit{Degrees of Freedom, DOF}), una configurazione che rappresenta lo \textit{standard de-facto} per la manipolazione completa nello spazio tridimensionale. Questa topologia permette di controllare non solo le coordinate cartesiane ($XYZ$) dell'organo terminale, ma anche il suo orientamento (\textit{Roll/Pitch/Yaw}). 
+
+Lo spazio di lavoro teorico del robot è descritto da un volume quasi sferico avente un raggio massimo dettato dallo sbraccio di $740$ mm. All'interno degli ambienti di simulazione, l'esatta definizione della cinematica diretta e inversa, unita alle proprietà inerziali dei singoli \textit{link} e ai limiti operativi dei giunti (in termini di posizione, velocità e coppia massima), è stata fedelmente replicata importando i file di configurazione standard forniti dalla casa madre (\texttt{z1.urdf} e i relativi \textit{macro file} \texttt{.xacro}). Questo garantisce che il modello dinamico calcolato dai motori fisici (PhysX e ODE) rispecchi rigorosamente i vincoli del sistema reale.
+
+\subsection{End-Effector e Configurazione del Task}
+Ai fini dell'addestramento, l'indagine è stata circoscritta esclusivamente a \textit{task} di \textbf{reaching} (inseguimento spaziale del target). Per l'organo terminale (\textit{end-effector}), sia in ambiente Unity che in Gazebo, è stato deliberatamente mantenuto il modello 3D originale della pinza Unitree, impostata in configurazione stabilmente chiusa. 
+
+Questa scelta progettuale presenta un duplice vantaggio: da un lato permette di mantenere le collision mesh e la distribuzione delle masse originali del \textit{gripper}, preservando la precisione della simulazione dinamica; dall'altro lato, evita l'introduzione di variabili aleatorie e di complessità computazionale aggiuntiva derivante dalla simulazione delle forze di contatto o dalle dinamiche di presa (\textit{grasping}). La configurazione del task prevede il successo dell'episodio ogniqualvolta la distanza euclidea tra la punta della pinza (\textit{gripper tip}) e il target spaziale scenda al di sotto di una soglia di tolleranza prefissata di $0.15$ m.
+
+\section{Definizione dei Task e Formulazione del Reinforcement Learning}
+Al fine di garantire un protocollo sperimentale rigoroso e riproducibile, è essenziale formalizzare il compito di \textit{reaching}. In questa sezione verranno delineati i costituenti fondamentali dell'interazione agente-ambiente: lo \textbf{spazio delle osservazioni}, che definisce il corredo informativo a disposizione dell'agente; lo \textbf{spazio delle azioni}, strettamente vincolato all'architettura di controllo scelta; e le \textbf{condizioni di terminazione} (\textit{failure and win conditions}), necessarie per la corretta convergenza della \textit{policy}.
+Successivamente, l'analisi si focalizzerà sulle specifiche implementative dei tre approcci oggetto di studio --- \textit{Q-Learning} Tabulare, \textit{Deep RL} in \textit{Joint Space} e \textit{Deep RL} in \textit{Task Space} --- descrivendo le strutture dati, i sistemi ausiliari e fornendo una rappresentazione algoritmica tramite pseudocodice per ciascuna strategia. Tale formalizzazione permetterà di isolare l'impatto delle scelte cinematiche dalle performance computazionali dei simulatori.
+\subsection{Spazio delle Osservazioni, Spazio delle Azioni e Reward Function}
+\subsubsection{Osservazioni} 
+Si è voluto, in linea generale, fornire all'agente il minor numero possibile di osservazioni in tutti gli approcci presi in considerazione, al fine di ridurre quanto più possibile il \textit{Sim-To-Real Gap}, avendo cura di introdurre unicamente osservazioni riproducibili in un ambiente reale. Le osservazioni registrate, inoltre, variano in base all'approccio adottato.
+
+\paragraph{Q-Learning Tabulare} 
+Al fine di ridurre le dimensioni finali della \textit{Q-Table}, lo spazio delle osservazioni nell'approccio tabulare ha dimensionalità pari a 3: $O_t = [\Delta X, \Delta Y, \Delta Z]$. Il vettore citato viene registrato come una singola osservazione che rappresenta la distanza relativa e discretizzata fra la posizione in cui vuole spostarsi l'\textit{end-effector} (ovvero il \textit{target} dell'IK) e l'effettiva posizione del \textit{target} finale.
+
+\paragraph{DRL su Joint Space} 
+Per operare su \textit{Joint Space}, l'agente deve essere in grado di raccogliere sia osservazioni relative all'esterocezione, similmente a quanto definito nel paragrafo precedente, sia di valutare la propria posa nello spazio tridimensionale tramite osservazioni di natura propriocettiva, quali la rotazione attuale dei propri giunti e la rispettiva velocità. In questo caso, quindi, lo spazio delle osservazioni ha dimensionalità pari a 10: 2 osservazioni propriocettive per ognuno dei 3 giunti, assieme ad un vettore di 3 osservazioni che descrive la distanza relativa non discretizzata fra la posizione dell'\textit{end-effector} e il \textit{target}, e ad un singolo numero decimale che descrive la distanza euclidea assoluta fra \textit{end-effector} e \textit{target}: $\mathbf{O}_t = [q_1, q_2, q_3, \dot{q}_1, \dot{q}_2, \dot{q}_3, \Delta X, \Delta Y, \Delta Z, d] \in \mathbb{R}^{10}$.
+
+\paragraph{DRL su Task Space} 
+Operando su \textit{Task Space}, è possibile ridurre il numero di osservazioni propriocettive: verrà solamente registrata la posizione spaziale desiderata, sotto forma di un vettore tridimensionale. Essendo oggetto dell'addestramento l'\textit{Inverse Kinematics Target} (necessario al funzionamento dell'\textit{IKSolver}), vengono categorizzate come esterocettive sia la distanza relativa non discretizzata fra la posizione dell'\textit{end-effector} e il \textit{target}, sia la distanza fra l'\textit{Inverse Kinematics Target} e l'\textit{end-effector}. Quest'ultimo vettore tridimensionale è fondamentale poiché introduce maggiore solidità al sistema, mitigando le instabilità che la latenza di inseguimento del \textit{solver} comporta durante il movimento fisico del braccio meccanico. Lo stato è quindi definito come $\mathbf{O}_t = [\Delta\mathbf{x}_{ik}, \Delta\mathbf{x}_{target}, \mathbf{p}_{ik}] \in \mathbb{R}^9$, ovvero, rispettivamente, il vettore distanza tra \textit{end-effector} e \textit{IK Target}, fra \textit{end-effector} e \textit{target} finale, e la posizione spaziale dell'\textit{IK Target}.
+
+Per agevolare il confronto tra le diverse configurazioni adottate, la Tabella \ref{tab:riassunto_osservazioni} propone una sintesi delle caratteristiche fondamentali dello spazio delle osservazioni per ciascuna architettura.
+
+\begin{table}[htbp]
+    \centering
+    \caption{Sintesi delle configurazioni dello Spazio delle Osservazioni per i tre approcci architetturali.}
+    \vspace{0.2cm}
+    \renewcommand{\arraystretch}{1.5}
+    \begin{tabular}{|l|c|l|l|}
+        \hline
+        \textbf{Architettura} & \textbf{Dim.} & \textbf{Composizione Sensoriale} & \textbf{Formulazione dello Stato ($\mathbf{O}_t$)} \\
+        \hline
+        Q-Learning Tabulare & 3 & Esterocezione (Discreta) & $[\Delta X, \Delta Y, \Delta Z]$ \\
+        \hline
+        DRL in \textit{Joint Space} & 10 & Propriocezione (6) + Esterocezione (4) & $[q_1, q_2, q_3, \dot{q}_1, \dot{q}_2, \dot{q}_3, \Delta X, \Delta Y, \Delta Z, d]$ \\
+        \hline
+        DRL in \textit{Task Space} & 9 & Propriocezione (3) + Esterocezione (6) & $[\Delta\mathbf{x}_{ik}, \Delta\mathbf{x}_{target}, \mathbf{p}_{ik}]$ \\
+        \hline
+    \end{tabular}
+    \label{tab:riassunto_osservazioni}
+\end{table}
+\subsection{Approccio 1: Q-Learning Tabulare e Cinematica Inversa}
+L'approccio mirato al Q-Learning tabulare introduce la necessità di definire la \textit{Q-Table}, una struttura dati ausiliare di natura matriciale la cui funzione è stata precedentemente discussa, e di un sistema di \textit{Inverse Kinematics} atto a permettere la definizione del \textit{task space} necessario all'implementazione dell'algoritmo in esame. 
+
+\subsubsection{Q-Table}
+La \textit{Q-Table} sulla quale verrà basato l'algoritmo di Q-Learning Tabulare necessita di 3 elementi fondamentali: gli stati raggiungibili, che ne costituiscono le righe; le azioni effettuabili, attraverso le quali lo stato muta, che ne definiscono le colonne; e il \textit{Q-Value}, ovvero il ritorno atteso dall'azione effettuata in un dato stato, memorizzato all'interno delle celle.
+
+\paragraph{Stati Raggiungibili} Uno stato, nel caso in esame, è definito come la distanza, misurata in \textit{step} discreti, dal \textit{target} lungo i tre assi cartesiani. Ogni stato viene registrato come una stringa formattata secondo la logica $\Delta X\_\Delta Y\_\Delta Z$. Le possibili combinazioni raggiungibili sono limitate sia dalla dimensione del volume che l'agente può effettivamente esplorare, sia dalla dimensione del passo effettuabile. Si definisce come dimensione massima il volume di un parallelepipedo centrato nell'\textit{end-effector} di dimensioni $0.4 \times 0.2 \times 0.8$ metri cubi, e come \textit{step} una distanza di 0.02 metri. Questa discretizzazione spaziale genera un totale di 9.471 stati teorici. 
+
+\paragraph{Azioni Effettuabili} Le azioni effettuabili si limitano a 2 manovre per ogni asse dello spazio tridimensionale. Su ogni asse è quindi possibile avanzare o arretrare di una distanza costante (pari allo \textit{step} definito nel paragrafo precedente), generando uno spazio delle azioni discreto composto da 6 possibili movimenti totali. 
+
+\paragraph{Q-Value} I valori inseriti nella \textit{Q-Table} si basano sull'esperienza accumulata dall'agente tramite la \textit{reward function} implementata. Inizialmente, al momento della prima esplorazione di un nuovo stato, tutti i \textit{Q-Value} per le 6 azioni vengono inizializzati a zero. Iterazione dopo iterazione, questi valori vengono aggiornati sovrascrivendo la tabella, convergendo progressivamente verso una stima che tiene conto della penalità legata all'opposto della distanza euclidea fra l'\textit{end-effector} del braccio meccanico e il \textit{target}.
+\subsubsection{Inverse Kinematics}
+Il funzionamento dell'algoritmo si articola in tre fasi logico-matematiche fondamentali:
+
+\paragraph{1. Modellazione della Cinematica Diretta} 
+Il solutore necessita primariamente di valutare la posa dell'\textit{end-effector} a partire da una data configurazione articolare $\mathbf{q}$. La Cinematica Diretta (\textit{Forward Kinematics}, FK) è calcolata analiticamente attraversando la catena cinematica del robot dalla base fino all'organo terminale. Per ogni giunto $i$, la rotazione locale viene composta con la rotazione del giunto precedente, sommando i vettori di \textit{offset} strutturale costanti (estratti dai modelli CAD originari del robot). Questo approccio permette di simulare matematicamente la posizione della pinza senza interferire con il motore fisico (\textit{physics engine}) che governa la simulazione dinamica globale.
+
+\paragraph{2. Stima del Gradiente e Ottimizzazione} 
+Il cuore del solutore è finalizzato alla minimizzazione di una funzione di costo $f(\mathbf{q})$, definita come la distanza euclidea tra la posizione spaziale calcolata tramite FK e il \textit{target} richiesto dall'agente:
+\begin{equation}
+    f(\mathbf{q}) = \|\mathbf{x}_{target} - \text{FK}(\mathbf{q})\|
+\end{equation}
+A causa della non linearità della funzione FK, il solutore stima il gradiente parziale per ogni giunto $q_i$ utilizzando il \textbf{metodo delle differenze finite}. Applicando una perturbazione infinitesima $\delta$ (\textit{Sampling Distance}) all'angolo del giunto in esame, si calcola la variazione della funzione di costo:
+\begin{equation}
+    \frac{\partial f}{\partial q_i} \approx \frac{f(q_i + \delta) - f(q_i)}{\delta}
+\end{equation}
+Ottenuta la pendenza della funzione, l'algoritmo aggiorna l'angolo del giunto muovendosi in direzione opposta al gradiente, proporzionalmente a un \textit{Learning Rate} $\alpha$:
+\begin{equation}
+    q_i^{(k+1)} = q_i^{(k)} - \alpha \frac{\partial f}{\partial q_i}
+\end{equation}
+
+\paragraph{3. Imposizione dei Vincoli e Attuazione} 
+Un aspetto critico ai fini della riduzione del \textit{Sim-To-Real Gap} è l'integrazione dei vincoli meccanici. Ad ogni iterazione $k$, l'angolo calcolato $q_i$ viene vincolato (\textit{clamping}) all'interno dell'intervallo operativo $[q_{min}, q_{max}]$ specifico per quel motore, prevenendo configurazioni fisicamente irrealizzabili. 
+Una volta che l'errore $f(\mathbf{q})$ scende al di sotto di una soglia di tolleranza predefinita, o al raggiungimento del numero massimo di iterazioni, le coordinate angolari finali vengono trasmesse ai controllori proporzionali-derivativi (PD) del simulatore (tramite componenti di tipo \textit{Articulation Body}), i quali si occupano di generare i momenti di forza (\textit{torques}) necessari ad attuare fisicamente il movimento.
+\subsubsection{Algoritmo di Q-Learning}
+L'architettura del nodo di controllo si fonda sul ciclo iterativo tipico del Reinforcement Learning \textit{on-policy}. Ad ogni intervallo temporale discreto ($\Delta t = 0.15s$), l'agente campiona l'ambiente, aggiorna la stima dei \textit{Q-Value} sfruttando l'Equazione di Bellman e attua la nuova manovra. 
+
+Un elemento di novità introdotto in questa implementazione è la gestione ibrida delle penalità: la funzione di \textit{Reward} principale si basa sulla distanza fisica dell'\textit{end-effector} reale, ma è stata integrata un'ulteriore penalità (\textit{IK Error}) calcolata sul divario tra l'\textit{IK Target} e la pinza reale. Questo accorgimento disincentiva l'agente dal richiedere movimenti che violino i limiti dinamici o cinematici del braccio.
+
+La logica di esecuzione è riassunta nell'Algoritmo \ref{alg:qlearning}, che astrae l'implementazione in ambiente Unity.
+
+\begin{algorithm}[htbp]
+\caption{Ciclo di Addestramento Q-Learning su IK Target}
+\label{alg:qlearning}
+\begin{algorithmic}[1]
+\Require $\alpha$ (Learning Rate), $\gamma$ (Discount Factor), $\epsilon$ (Exploration Rate)
+\State Inizializza \textit{Q-Table} $Q(s, a)$ a 0 per ogni $s \in \mathcal{S}, a \in \mathcal{A}$
+\State $s \gets$ DiscretizzaDistanza(Target, Cube)
+\State $a \gets$ EpsilonGreedy($Q$, $s$, $\epsilon$) \Comment{Sceglie la prima azione}
+\Loop \text{ per ogni step temporale}
+    \State ApplicaAzione(IKTarget, $a$)
+    \State Attendi simulazione fisica e risposta del solutore IK
+    \State $s' \gets$ DiscretizzaDistanza(IKTarget, Cube)
+    \State $r \gets - \text{Distanza}(\text{EndEffector}, \text{Cube})$
+    
+    \If{$\text{Distanza}(\text{EndEffector}, \text{IKTarget}) > 0.05\text{m}$}
+        \State $r \gets r - 5$ \Comment{Penalità superamento limiti cinematici}
+    \EndIf
+    
+    \If{\text{Collisione} \textbf{or} \text{Fallimento}}
+        \State $r \gets r - 50$
+        \State $Q(s, a) \gets Q(s, a) + \alpha [r - Q(s, a)]$
+        \State ResettaEpisodio()
+        \State \textbf{continue}
+    \ElsIf{$\text{Distanza}(\text{EndEffector}, \text{Cube}) < 0.15\text{m}$}
+        \State $r \gets 100$ \Comment{Premio raggiungimento obiettivo}
+        \State $Q(s, a) \gets Q(s, a) + \alpha [r - Q(s, a)]$
+        \State ResettaEpisodio()
+        \State \textbf{continue}
+    \EndIf
+    
+    \State $Q(s, a) \gets Q(s, a) + \alpha [r + \gamma \max_{a'} Q(s', a') - Q(s, a)]$ \Comment{Equazione di Bellman}
+    
+    \State $a' \gets$ EpsilonGreedy($Q$, $s'$, $\epsilon$)
+    \State $s \gets s'$
+    \State $a \gets a'$
+\EndLoop
+\end{algorithmic}
+\end{algorithm}
+\subsection{Approccio 2: Deep Reinforcement Learning in Joint Space}
+L'approccio basato sul \textit{Deep Reinforcement Learning} nello spazio dei giunti (\textit{Joint Space}) differisce radicalmente dal metodo tabulare. In questa configurazione, l'agente interagisce direttamente con i gradi di libertà del manipolatore, eliminando lo strato di astrazione fornito dal solutore IK. Di conseguenza, la rete neurale deve apprendere in modo implicito la complessa cinematica diretta non lineare del braccio robotico, coordinando simultaneamente le rotazioni dei singoli attuatori per raggiungere l'obiettivo nello spazio cartesiano.
+
+\subsubsection{Spazio delle Azioni (Action Space)}
+Il paradigma del Deep RL permette di abbandonare le azioni discrete a favore di un controllo continuo, essenziale per garantire la fluidità del movimento robotico e per operare sull'intero spazio di lavoro del manipolatore. 
+
+Lo spazio delle azioni è formalizzato come un vettore continuo di dimensionalità pari a 3:
+\begin{equation}
+    \mathbf{A}_t = [a_1, a_2, a_3] \in \mathbb{R}^3 \quad \text{con} \quad a_i \in [-1, 1]
+\end{equation}
+Ogni componente $a_i$ del vettore rappresenta l'output normalizzato prodotto dalla politica attuatrice (\textit{Actor Network}) per un giunto specifico. Dal punto di vista logico, tale valore adimensionale indica la direzione e l'intensità dell'incremento angolare desiderato rispetto alla posa corrente. La successiva trasposizione di questo vettore normalizzato nei reali limiti meccanici del robot, unitamente all'imposizione dei vincoli di sicurezza cinematici, è demandata all'ambiente di simulazione fisico.
+
+\subsubsection{Funzione di Reward e Condizioni di Terminazione}
+Operando in uno spazio d'azione continuo e non lineare, la modellazione della funzione di rinforzo (\textit{Reward Shaping}) diventa il mezzo principale per instradare i gradienti della rete verso l'ottimo locale o globale. 
+
+Per guidare efficacemente l'agente, si definisce una funzione di rinforzo densa (\textit{Dense Reward}) basata sulla penalizzazione della distanza euclidea $d$ tra l'organo terminale (\textit{end-effector}) e il \textit{target}. Ad ogni passo decisionale, l'agente accumula una ricompensa incrementale negativa proporzionale a tale distanza:
+\begin{equation}
+    r_{step} = - c \cdot d
+\end{equation}
+dove $c$ è una costante di scalamento introdotta per mantenere i valori del \textit{reward} in un \textit{range} numericamente stabile per l'algoritmo di apprendimento.
+
+Il completamento o l'interruzione prematura dell'addestramento all'interno del singolo episodio dipendono da due condizioni terminali contrapposte:
+\begin{itemize}
+    \item \textbf{Successo (\textit{Win Condition}):} L'episodio termina positivamente se la distanza $d$ scende al di sotto di una soglia minima di tolleranza, indicando l'avvenuto \textit{reaching}. In tal caso, l'agente riceve un premio terminale positivo elevato.
+    \item \textbf{Fallimento (\textit{Failure Condition}):} L'episodio subisce una terminazione forzata (\textit{truncation}) se l'agente assume pose divergenti, portando l'organo terminale oltre una distanza massima consentita dal \textit{target}. A tale evento corrisponde una penalità terminale. Questa condizione limite risulta essenziale per evitare l'esplorazione di aree dello spazio di stato non utili ai fini del \textit{task}, ottimizzando le risorse computazionali.
+\end{itemize}
+
+La dinamica di interazione tra l'agente DRL e l'ambiente di simulazione segue un flusso ciclico di campionamento, attuazione e valutazione. A differenza dell'approccio tabulare, l'agente non aggiorna direttamente una matrice di valori, ma raccoglie transizioni (stato, azione, \textit{reward}) che verranno successivamente inviate in \textit{batch} all'ottimizzatore PPO per l'aggiornamento dei pesi della rete neurale.
+
+L'algoritmo \ref{alg:drl_joint} astrae la logica del nodo decisionale implementato, evidenziando il processo di normalizzazione delle osservazioni, la trasformazione delle azioni continue in \textit{target} articolari e l'erogazione dei rinforzi in base ai vincoli spaziali definiti.
+
+\begin{algorithm}[htbp]
+\caption{Ciclo di Interazione dell'Agente DRL in \textit{Joint Space}}
+\label{alg:drl_joint}
+\begin{algorithmic}[1]
+\Require Politica attivatrice $\pi_\theta(\mathbf{a}|s)$, Costante di scala $k$, Soglie $d_{succ}$, $d_{fail}$
+\State Inizializza l'ambiente e ripristina la posa di \textit{default} $\mathbf{\theta}_{def}$
+\Loop \text{ per ogni step temporale}
+    \State \textbf{1. Costruzione dello Stato (Osservazione):}
+    \State $\mathbf{q}, \dot{\mathbf{q}} \gets$ LeggiStatoGiunti() \Comment{Propriocezione}
+    \State $\Delta \mathbf{x}, d \gets$ LeggiErroreSpaziale() \Comment{Esterocezione}
+    \State $s \gets [\mathbf{q}/\pi, 0.1\cdot\dot{\mathbf{q}}, \Delta \mathbf{x}, d]$ \Comment{Normalizzazione vettoriale}
+
+    \State \textbf{2. Scelta ed Esecuzione dell'Azione:}
+    \State $\mathbf{a} \gets \pi_\theta(s)$ \Comment{Campionamento dell'azione $\mathbf{a} \in [-1, 1]^3$}
+    \For{$i = 1$ \textbf{to} $3$}
+        \State $\Delta \theta_i \gets a_i \cdot k$ \Comment{Scalamento della magnitudo}
+        \State $\theta_i^{target} \gets \text{clamp}(\theta_i + \Delta \theta_i, \theta_{min}, \theta_{max})$ \Comment{Imposizione dei limiti}
+        \State AttuaComandoFisico($i, \theta_i^{target}$)
+    \EndFor
+
+    \State \textbf{3. Valutazione dell'Ambiente (Reward):}
+    \State Attendi aggiornamento dinamico dell'ambiente fisico
+    \State $d \gets$ CalcolaDistanzaEuclidea(\text{EndEffector}, \text{Target})
+    \State $r \gets -c \cdot d$ \Comment{Erogazione del \textit{reward} denso}
+
+    \If{$d < d_{succ}$}
+        \State $r \gets r + R_{succ}$ \Comment{Premio terminale di successo}
+        \State MemorizzaTransizione($s, \mathbf{a}, r, \text{Terminale}$)
+        \State ResettaEpisodio()
+    \ElsIf{$d > d_{fail}$}
+        \State $r \gets r - R_{fail}$ \Comment{Penalità per divergenza spaziale}
+        \State MemorizzaTransizione($s, \mathbf{a}, r, \text{Terminale}$)
+        \State ResettaEpisodio()
+    \Else
+        \State MemorizzaTransizione($s, \mathbf{a}, r, s')$ \Comment{Aggiunta al \textit{Buffer} per l'ottimizzatore}
+    \EndIf
+\EndLoop
+\end{algorithmic}
+\end{algorithm}
+\subsection{Approccio 3: Deep Reinforcement Learning in Task Space}
+L'ultimo approccio analizzato fonde i vantaggi del controllo continuo offerto dalle reti neurali con la semplificazione dimensionale tipica della Cinematica Inversa. In questa architettura ibrida (IK-RL), l'agente DRL non pilota direttamente i motori fisici, bensì agisce nello spazio operativo (\textit{Task Space}) controllando le coordinate cartesiane di un \textit{target} virtuale. Il compito di tradurre tale traiettoria spaziale in rotazioni meccaniche fluide è nuovamente delegato al solutore iterativo illustrato precedentemente.
+
+\subsubsection{Spazio delle Azioni (Action Space)}
+Invece di operare sulle coppie dei giunti, l'output della politica attuatrice definisce un vettore di traslazione tridimensionale. Lo spazio delle azioni continuo è formalizzato come:
+\begin{equation}
+    \mathbf{A}_t = [a_x, a_y, a_z] \in \mathbb{R}^3 \quad \text{con} \quad a_i \in [-1, 1]
+\end{equation}
+Ad ogni step di simulazione, l'azione generata dalla rete viene scalata da un moltiplicatore di velocità $v$ (impostato a $0.02$ m/step per garantire stabilità al solutore IK) e utilizzata per aggiornare la posizione spaziale del \textit{target} virtuale $\mathbf{p}_{ik}$:
+\begin{equation}
+    \mathbf{p}_{ik}^{(t+1)} = \text{clamp}\left( \mathbf{p}_{ik}^{(t)} + \mathbf{A}_t \cdot v, B_{min}, B_{max} \right)
+\end{equation}
+La funzione di \textit{clamping} vincola la posizione del \textit{target} all'interno di un \textit{Bounding Box} spaziale ($B_{min}, B_{max}$), corrispondente al \textit{workspace} utile del manipolatore. Questa "gabbia virtuale" previene esplorazioni irrealizzabili che porterebbero il solutore IK in zone di singolarità cinematica.
+
+\subsubsection{Funzione di Reward e Condizioni di Terminazione}
+La separazione tra il \textit{target} ideale (mosso dall'agente) e l'organo terminale reale (mosso dalla fisica e limitato dalla dinamica dei giunti) richiede una funzione di \textit{reward} sofisticata, in grado di armonizzare l'intento spaziale dell'IA con la conformità meccanica del robot.
+
+L'agente è guidato da una \textit{reward} densa basata sulla variazione della distanza (\textit{Delta Reward}). Siano $d_{ik}^{(t)}$ e $d_{ik}^{(t-1)}$ le distanze euclidee tra l'\textit{IK Target} e il bersaglio finale in due istanti successivi; la ricompensa immediata è calcolata come:
+\begin{equation}
+    r_{step} = d_{ik}^{(t-1)} - d_{ik}^{(t)}
+\end{equation}
+Tale formulazione premia esplicitamente le azioni che riducono la distanza e penalizza gli allontanamenti. 
+
+Per mitigare il \textit{Sim-To-Real Gap}, è stata introdotta una \textbf{penalità di scostamento dinamico} (effetto "guinzaglio"): se la distanza tra la pinza reale e l'\textit{IK target} supera una soglia critica di inseguimento ($0.15$ m), l'agente riceve una micro-penalità continua. Questo disincentiva repentine accelerazioni del bersaglio che i motori fisici non potrebbero fisicamente eguagliare.
+
+Il processo si conclude al verificarsi di specifiche condizioni terminali:
+\begin{itemize}
+    \item \textbf{Successo Ibrido (\textit{Win Condition}):} L'episodio si conclude con successo (erogando un premio massimo) se e solo se \textit{entrambi} i sistemi convergono sul bersaglio. Sia la distanza dell'\textit{IK Target} che quella della pinza fisica dal bersaglio devono essere inferiori alla soglia operativa $d_{succ}$.
+    \item \textbf{Fallimento e Timeout (\textit{Failure Condition}):} Una divergenza spaziale eccessiva dell'\textit{IK Target} rispetto all'obiettivo, o il raggiungimento del limite massimo di step temporali concessi, determinano l'interruzione dell'episodio con l'erogazione di una penalità terminale.
+\end{itemize}
+
+\subsubsection{Algoritmo di Esecuzione}
+La sinergia tra l'inferenza della rete neurale e l'ottimizzazione del solutore IK è descritta nell'Algoritmo \ref{alg:drl_task}.
+
+\begin{algorithm}[htbp]
+\caption{Ciclo di Interazione dell'Agente DRL in \textit{Task Space}}
+\label{alg:drl_task}
+\begin{algorithmic}[1]
+\Require Politica $\pi_\theta$, Velocità spaziale $v$, Soglie tolleranza $d_{succ}$, scostamento max $e_{ik}$
+\State Inizializza l'ambiente, la posa \textit{target} e resetta la dinamica di Unity
+\Loop \text{ per ogni step temporale}
+    \State \textbf{1. Costruzione dello Stato e Azione:}
+    \State $s \gets [\Delta\mathbf{x}_{ik}, \Delta\mathbf{x}_{target}, \mathbf{p}_{ik}]$ 
+    \State $\mathbf{A}_t \gets \pi_\theta(s)$ \Comment{L'agente decide il vettore di spostamento 3D}
+    \State $\mathbf{p}_{ik} \gets \text{ApplicaVincoli}(\mathbf{p}_{ik} + \mathbf{A}_t \cdot v)$
+    
+    \State \textbf{2. Risoluzione IK ed Esecuzione Fisica:}
+    \State $\mathbf{q}^{target} \gets \text{IKSolver}(\mathbf{p}_{ik}, \mathbf{q}^{corrente})$ \Comment{Calcolo angoli inversi}
+    \State InviaComandiFisiciAI Motori($\mathbf{q}^{target}$)
+    \State Attendi aggiornamento dinamico del motore \textit{PhysX}
+
+    \State \textbf{3. Valutazione e Reward:}
+    \State $\Delta d \gets$ CalcolaAvvicinamentoPallina()
+    \State $r \gets \Delta d$
+    
+    \If{$\|\mathbf{p}_{gripper} - \mathbf{p}_{ik}\| > e_{ik}$}
+        \State $r \gets r - \text{PenalitàGuinzaglio}$ \Comment{Mantiene la pallina vicina alla pinza}
+    \EndIf
+
+    \If{$\|\mathbf{p}_{ik} - \mathbf{p}_{target}\| < d_{succ}$ \textbf{and} $\|\mathbf{p}_{gripper} - \mathbf{p}_{target}\| < d_{succ}$}
+        \State MemorizzaTransizione($s, \mathbf{A}_t, r + R_{succ}, \text{Terminale}$)
+        \State ResettaEpisodio()
+    \ElsIf{\text{Divergenza Spaziale} \textbf{or} \text{Timeout}}
+        \State MemorizzaTransizione($s, \mathbf{A}_t, r - R_{fail}, \text{Terminale}$)
+        \State ResettaEpisodio()
+    \EndIf
+\EndLoop
+\end{algorithmic}
+\end{algorithm}
+
+\section{Sviluppo dell'Ambiente in Unity3D}
+\subsection{Modellazione Fisica e ArticulationBodies}
+\subsection{Integrazione dell'IKSolver Custom}
+\subsection{Configurazione di ML-Agents e Iperparametri}
+
+\section{Sviluppo dell'Ambiente in Gazebo e ROS}
+\subsection{Integrazione del Modello URDF e Controller}
+\subsection{Architettura del Nodo di Addestramento in Python}
